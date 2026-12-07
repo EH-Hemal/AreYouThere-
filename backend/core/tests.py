@@ -19,6 +19,134 @@ class ParticipationTests(TestCase):
         self.q=Question.objects.create(session=self.session,prompt='A tree?',kind='mcq',options=['Yes','No'],correct_option=0,status='open',opened_at=timezone.now(),deadline=timezone.now()+timedelta(seconds=60))
         self.client=APIClient();self.client.force_authenticate(self.student)
     def url(self,tail=''): return f'/api/sessions/{self.session.pk}/{tail}'
+    def test_code_resolution_does_not_join_or_expose_class_data(self):
+        newcomer=User.objects.create_user(username='resolve-student',email='resolve@test.test')
+        self.client.force_authenticate(newcomer)
+        before=self.session.memberships.count()
+        response=self.client.post('/api/sessions/resolve/',{'code':self.session.code})
+        self.assertEqual(response.status_code,200);self.assertFalse(response.json()['already_joined'])
+        self.assertNotIn('questions',response.json());self.assertNotIn('members',response.json())
+        self.assertEqual(self.session.memberships.count(),before)
+        self.assertEqual(self.client.post('/api/sessions/resolve/',{'code':'AAAAAA'}).status_code,404)
+        self.assertEqual(self.client.post('/api/sessions/resolve/',{'code':self.session.code,'session_id':999999}).status_code,400)
+        self.client.force_authenticate(self.teacher)
+        self.assertEqual(self.client.post('/api/sessions/resolve/',{'code':self.session.code}).status_code,403)
+
+    def test_code_resolution_rejects_elapsed_class_and_resumes_saved_identity(self):
+        self.client.post('/api/sessions/join/',{'code':self.session.code,'student_name':'Class Student','student_roll':'R001'})
+        self.assertTrue(self.client.post('/api/sessions/resolve/',{'code':self.session.code}).json()['already_joined'])
+        self.session.ends_at=timezone.now()-timedelta(seconds=1);self.session.save()
+        self.assertEqual(self.client.post('/api/sessions/resolve/',{'code':self.session.code}).status_code,400)
+    def test_class_join_identity_is_required_and_independent_of_profile(self):
+        self.assertEqual(self.client.post('/api/sessions/join/',{'code':self.session.code}).status_code,400)
+        body={'code':self.session.code,'student_name':'Class Alias','student_roll':'001-A'}
+        joined=self.member.joined_at
+        self.assertEqual(self.client.post('/api/sessions/join/',body).status_code,200)
+        self.student.first_name='Changed profile';self.student.email='changed@test.test';self.student.save()
+        row=snapshot(self.session,self.teacher)['members'][0]
+        self.assertEqual(row['name'],'Class Alias');self.assertEqual(row['student_roll'],'001-A');self.assertNotIn('email',row)
+        self.assertEqual(self.client.post('/api/sessions/join/',body).status_code,200)
+        self.member.refresh_from_db();self.assertEqual(self.member.joined_at,joined)
+        self.assertEqual(self.client.post('/api/sessions/join/',{**body,'student_name':'Different name'}).status_code,400)
+
+    def test_class_roll_is_unique_per_session_and_can_differ_across_classes(self):
+        body={'code':self.session.code,'student_name':'Class Alias','student_roll':'R001'}
+        self.assertEqual(self.client.post('/api/sessions/join/',body).status_code,200)
+        other=User.objects.create_user(username='otherstudent',email='otherstudent@test.test')
+        self.client.force_authenticate(other)
+        self.assertEqual(self.client.post('/api/sessions/join/',{**body,'student_roll':'r001'}).status_code,400)
+        self.assertFalse(Membership.objects.filter(session=self.session,student=other).exists())
+        second=Session.objects.create(owner=self.teacher,title='Another class')
+        self.client.force_authenticate(self.student)
+        self.assertEqual(self.client.post('/api/sessions/join/',{**body,'code':second.code,'student_name':'Different Class Name'}).status_code,200)
+        self.assertEqual(snapshot(second,self.teacher)['members'][0]['name'],'Different Class Name')
+
+    def test_legacy_identity_is_not_invented_and_exports_use_join_details(self):
+        row=snapshot(self.session,self.teacher)['members'][0]
+        self.assertEqual(row['name'],'Name not provided');self.assertIsNone(row['student_roll'])
+        self.client.post('/api/sessions/join/',{'code':self.session.code,'student_name':'Join Name','student_roll':'001'})
+        self.client.force_authenticate(self.teacher)
+        for tail in ['export/','attendance/export/']:
+            csv=self.client.get(self.url(tail)).content.decode()
+            self.assertIn('ID/Roll',csv);self.assertIn('Join Name',csv);self.assertIn('001',csv);self.assertNotIn(self.student.email,csv)
+    def test_join_appears_in_attendance_before_any_completed_checkpoint(self):
+        response=self.client.post('/api/sessions/join/',{'code':self.session.code,'student_name':'Class Student','student_roll':'R001'})
+        self.assertEqual(response.status_code,200)
+        row=snapshot(self.session,self.teacher)['members'][0]
+        self.assertEqual(row['student_id'],self.student.pk)
+        self.assertEqual(row['attendance']['completed'],0)
+        self.assertEqual(row['attendance']['status'],'pending')
+
+    def test_attendance_threshold_boundary_excuses_and_late_join(self):
+        now=timezone.now();self.q.deadline=now-timedelta(seconds=1);self.q.save()
+        self.session.attendance_miss_limit=20;self.session.save()
+        for _ in range(4):
+            q=Question.objects.create(session=self.session,prompt='Answered',kind='short',status='closed',opened_at=now-timedelta(seconds=2),deadline=now-timedelta(seconds=1))
+            Response.objects.create(question=q,membership=self.member,answer='Here',correct=False)
+        future=Question.objects.create(session=self.session,prompt='Still open',kind='short',status='open',opened_at=now,deadline=now+timedelta(seconds=30))
+        old=Question.objects.create(session=self.session,prompt='Before join',kind='short',status='closed',opened_at=now-timedelta(minutes=10),deadline=now-timedelta(minutes=9))
+        a=snapshot(self.session,self.teacher)['members'][0]['attendance']
+        self.assertEqual(a['completed'],5);self.assertEqual(a['miss_percent'],20);self.assertEqual(a['status'],'present')
+        self.session.attendance_miss_limit=19;self.session.save()
+        self.assertEqual(snapshot(self.session,self.teacher)['members'][0]['attendance']['status'],'absent')
+        MissReason.objects.create(question=self.q,membership=self.member,text='Lost internet',status='accepted')
+        a=snapshot(self.session,self.teacher)['members'][0]['attendance']
+        self.assertEqual(a['miss_percent'],0);self.assertEqual(a['excused'],1);self.assertEqual(a['status'],'present')
+        self.session.attendance_excuse_misses=False;self.session.save()
+        self.assertEqual(snapshot(self.session,self.teacher)['members'][0]['attendance']['status'],'absent')
+
+    def test_attendance_policy_and_export_owner_permissions(self):
+        body={'action':'attendance_policy','miss_limit':20,'excuse_misses':True}
+        self.assertEqual(self.client.post(self.url(),body,format='json').status_code,403)
+        self.assertEqual(self.client.get(self.url('attendance/export/')).status_code,403)
+        self.client.force_authenticate(self.other)
+        self.assertEqual(self.client.post(self.url(),body,format='json').status_code,403)
+        self.client.force_authenticate(self.teacher)
+        self.assertEqual(self.client.post(self.url(),{**body,'miss_limit':101},format='json').status_code,400)
+        self.assertEqual(self.client.post(self.url(),body,format='json').status_code,200)
+        self.session.refresh_from_db();self.assertEqual(self.session.attendance_miss_limit,20)
+        self.assertIn('Maximum allowed miss percentage',self.client.get(self.url('attendance/export/')).content.decode())
+    def test_login_selected_role_matches_account(self):
+        client=APIClient()
+        self.teacher.username=self.teacher.email;self.teacher.save()
+        credentials={'email':self.teacher.email,'password':'password-for-tests'}
+        wrong=client.post('/api/auth/login/',{**credentials,'role':'student'})
+        self.assertEqual(wrong.status_code,400);self.assertNotIn('token',wrong.json())
+        self.assertEqual(client.post('/api/auth/login/',{**credentials,'role':'teacher'}).status_code,200)
+        self.assertEqual(User.objects.get(pk=self.teacher.pk).role,'teacher')
+    def test_recovery_blocks_manual_and_scheduled_questions(self):
+        from .services import open_question
+        from rest_framework.exceptions import ValidationError
+        now=timezone.now()
+        self.session.recovery_delay=10;self.session.recovery_duration=20;self.session.save()
+        self.q.status='closed';self.q.deadline=now-timedelta(seconds=1);self.q.save()
+        queued=Question.objects.create(session=self.session,prompt='Next',kind='short',status='scheduled',scheduled_at=now)
+        with self.assertRaises(ValidationError): open_question(self.session,queued,now)
+        advance_schedule();queued.refresh_from_db();self.assertEqual(queued.status,'scheduled')
+        open_question(self.session,queued,now+timedelta(seconds=30))
+        self.assertEqual(queued.status,'open')
+
+    def test_repeat_creates_distinct_question_after_complete_cycle(self):
+        now=timezone.now()
+        self.q.status='closed';self.q.deadline=now-timedelta(seconds=60);self.q.save()
+        self.session.delivery_mode='fixed';self.session.interval_seconds=10;self.session.repeat_question=True;self.session.next_question_at=now-timedelta(seconds=1);self.session.save()
+        advance_schedule()
+        repeated=self.session.questions.exclude(pk=self.q.pk).get()
+        self.assertEqual(repeated.prompt,self.q.prompt);self.assertEqual(repeated.status,'open')
+        self.assertFalse(repeated.responses.exists())
+        advance_schedule();self.assertEqual(self.session.questions.count(),2)
+
+    def test_plan_capacity_includes_recovery_and_gap_and_creation_is_atomic(self):
+        from .timing import capacity
+        self.session.class_duration=600;self.session.question_duration=30;self.session.recovery_delay=10;self.session.recovery_duration=20;self.session.interval_seconds=60
+        self.assertEqual(capacity(self.session),5)
+        self.client.force_authenticate(self.teacher)
+        base={'title':'Prepared','class_duration':600,'delivery_mode':'fixed','interval_seconds':60,'question_duration':30,'recovery_delay':10,'recovery_duration':20}
+        question={'prompt':'Are you there?','kind':'short'}
+        self.assertEqual(self.client.post('/api/sessions/',{**base,'prepared_questions':[question]*6},format='json').status_code,400)
+        self.assertFalse(Session.objects.filter(title='Prepared').exists())
+        response=self.client.post('/api/sessions/',{**base,'repeat_question':True,'prepared_questions':[question]},format='json')
+        self.assertEqual(response.status_code,201);self.assertEqual(len(response.json()['questions']),1)
     def test_directory_hides_codes_and_selected_class_requires_matching_code(self):
         data=self.client.get('/api/classes/').json()
         self.assertTrue(any(x['id']==self.session.pk for x in data))
@@ -38,8 +166,8 @@ class ParticipationTests(TestCase):
             self.assertEqual(self.client.post(url,{'text':'Too late'}).status_code,400)
 
     def test_persistent_delivery_and_automatic_class_end(self):
-        now=timezone.now();self.q.status='closed';self.q.save()
-        self.session.delivery_mode='fixed';self.session.interval_seconds=30;self.session.next_question_at=now-timedelta(seconds=1);self.session.ends_at=now+timedelta(seconds=60);self.session.save()
+        now=timezone.now();self.q.status='closed';self.q.closed_at=now-timedelta(seconds=60);self.q.save()
+        self.session.delivery_mode='fixed';self.session.interval_seconds=30;self.session.next_question_at=now-timedelta(seconds=1);self.session.ends_at=now+timedelta(seconds=120);self.session.save()
         queued=Question.objects.create(session=self.session,prompt='Next',kind='short')
         advance_schedule();queued.refresh_from_db();self.session.refresh_from_db()
         self.assertEqual(queued.status,'open');self.assertGreater(self.session.next_question_at,now)
@@ -120,7 +248,7 @@ class ParticipationTests(TestCase):
         self.assertEqual(len(self.client.get(self.url()).json()['members']),1)
     def test_rejoin_preserves_initial_join_time(self):
         joined=self.member.joined_at
-        self.client.post('/api/sessions/join/',{'code':self.session.code})
+        self.client.post('/api/sessions/join/',{'code':self.session.code,'student_name':'Class Student','student_roll':'R001'})
         self.member.refresh_from_db();self.assertEqual(self.member.joined_at,joined)
         self.assertEqual(self.session.memberships.count(),1)
     def test_end_closes_question(self):
@@ -128,7 +256,7 @@ class ParticipationTests(TestCase):
         self.assertEqual(self.client.post(self.url(),{'action':'end'}).status_code,200)
         self.q.refresh_from_db();self.assertEqual(self.q.status,'closed');self.assertIsNotNone(self.q.closed_at)
         self.client.force_authenticate(self.student)
-        self.assertEqual(self.client.post('/api/sessions/join/',{'code':self.session.code}).status_code,400)
+        self.assertEqual(self.client.post('/api/sessions/join/',{'code':self.session.code,'student_name':'Class Student','student_roll':'R001'}).status_code,400)
     def test_reason_review_keeps_original_miss(self):
         self.q.deadline=timezone.now()-timedelta(milliseconds=1);self.q.status='closed';self.q.save()
         self.assertEqual(self.client.post(self.url(f'questions/{self.q.pk}/reason/'),{'text':'Internet dropped'}).status_code,201)
@@ -151,7 +279,7 @@ class ParticipationTests(TestCase):
         Membership.objects.filter(pk=self.member.pk).update(last_seen=timezone.now()-timedelta(seconds=46))
         self.assertEqual(snapshot(self.session,self.student)['members'][0]['connection'],'offline')
     def test_scheduler_recovery_and_idempotency(self):
-        self.q.status='closed';self.q.save()
+        self.q.status='closed';self.q.closed_at=timezone.now();self.q.save()
         scheduled=Question.objects.create(session=self.session,prompt='Recovered schedule',kind='short',status='scheduled',scheduled_at=timezone.now()-timedelta(seconds=10),duration=30)
         advance_schedule();scheduled.refresh_from_db();opened=scheduled.opened_at
         self.assertEqual(scheduled.status,'open');self.assertIsNotNone(opened)
@@ -168,7 +296,7 @@ class ParticipationTests(TestCase):
         self.assertEqual(self.client.post(self.url(f'responses/{r.pk}/grade/'),{'correct':False},format='json').status_code,200)
         self.assertEqual(snapshot(self.session,self.student)['members'][0]['answered'],1)
     def test_csv_export_is_formula_safe_and_owner_only(self):
-        self.student.first_name='=HYPERLINK("bad")';self.student.save()
+        self.member.display_name='=HYPERLINK("bad")';self.member.student_roll='=ID';self.member.save()
         self.assertEqual(self.client.get(self.url('export/')).status_code,403)
         self.client.force_authenticate(self.teacher)
         data=self.client.get(self.url('export/')).content.decode();self.assertIn("'=HYPERLINK",data)
@@ -194,7 +322,10 @@ class SocketTests(TransactionTestCase):
             for _ in range(2):
                 socket=WebsocketCommunicator(app,f'/ws/sessions/{room.pk}/?ticket={ticket}')
                 connected,_=await socket.connect();self.assertTrue(connected)
-                self.assertEqual(await socket.receive_json_from(),{'type':'sync'});await socket.disconnect()
+                self.assertEqual(await socket.receive_json_from(),{'type':'sync'})
+                await socket.send_json_to({'type':'ping'})
+                self.assertEqual(await socket.receive_json_from(),{'type':'pong'})
+                await socket.disconnect()
             bad=WebsocketCommunicator(app,f'/ws/sessions/{room.pk}/?ticket=invalid')
             connected,_=await bad.connect();self.assertFalse(connected);await bad.disconnect()
         async_to_sync(check)()

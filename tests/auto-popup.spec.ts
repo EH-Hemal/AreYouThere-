@@ -1,0 +1,53 @@
+import {test,expect,chromium} from '@playwright/test';
+import fs from 'node:fs';
+import path from 'node:path';
+const credentials=JSON.parse(fs.readFileSync('.runtime/browser-test.json','utf-8'));
+const api='http://127.0.0.1:8000/api';
+
+test('student popup opt-in opens questions and recovery once, and opt-out stops automatic windows',async()=>{
+ const context=await chromium.launchPersistentContext('',{channel:'msedge',headless:true,viewport:null,args:[`--disable-extensions-except=${path.resolve('dist/extension')}`,`--load-extension=${path.resolve('dist/extension')}`]});
+ try{
+  let [worker]=context.serviceWorkers();if(!worker)worker=await context.waitForEvent('serviceworker');
+  const id=worker.url().split('/')[2],panel=await context.newPage();
+  await panel.goto(`chrome-extension://${id}/extension/panel.html`);
+  await panel.getByRole('button',{name:'Create account',exact:true}).first().click();
+  await panel.getByLabel('Full name').fill('Popup Student');await panel.getByLabel('Email address').fill(credentials.student);await panel.getByLabel('Password',{exact:true}).fill(credentials.password);
+  await panel.getByRole('button',{name:'Create account',exact:true}).last().click();
+  const choice=panel.getByRole('checkbox',{name:'Auto-open question window'});
+  await expect(choice).not.toBeChecked();await choice.check();
+  const login=await context.request.post(`${api}/auth/login/`,{data:{email:credentials.teacher,password:credentials.password,role:'teacher'}});expect(login.ok()).toBeTruthy();
+  const {token}=await login.json(),headers={Authorization:`Token ${token}`};
+  const session=await context.request.post(`${api}/sessions/`,{headers,data:{title:'Popup check',recovery_delay:2,recovery_duration:30}});expect(session.status()).toBe(201);const room=await session.json();
+  await panel.getByLabel('Session code').fill(room.code);await expect(panel.getByLabel('Student name',{exact:true})).toHaveCount(0);await panel.locator('.join-card').getByRole('button',{name:'Continue'}).click();await panel.getByRole('dialog').getByLabel('Student name',{exact:true}).fill('Popup Student');await panel.getByRole('dialog').getByLabel('Student ID / Roll').fill('2026-001');await panel.getByRole('dialog').getByRole('button',{name:'Join class'}).click();
+  await expect(panel.getByRole('heading',{name:'You’re in the lobby.'})).toBeVisible();
+  await context.request.post(`${api}/sessions/${room.id}/`,{headers,data:{action:'start'}});
+  const question=await context.request.post(`${api}/sessions/${room.id}/questions/`,{headers,data:{prompt:'Popup question',kind:'short',duration:10}});const q=(await question.json()).questions[0];
+  await panel.close();
+  const popupEvent=context.waitForEvent('page');
+  expect((await context.request.post(`${api}/sessions/${room.id}/questions/${q.id}/`,{headers,data:{action:'open'}})).ok()).toBeTruthy();
+  const popup=await popupEvent;await popup.waitForLoadState();await expect(popup.locator('.student-prompt')).toHaveText('Popup question');
+  await expect(popup.locator('.prompt-settings input[type="checkbox"]')).toBeChecked();
+  await popup.screenshot({path:'verification/auto-question-window.png',fullPage:true});
+  await popup.close();
+  await worker.evaluate(async()=>{await chrome.storage.local.set({autoOpenPrompts:false});await chrome.storage.local.set({autoOpenPrompts:true})});
+  await expect.poll(()=>worker.evaluate(()=>chrome.storage.local.get('handledPrompts').then(d=>d.handledPrompts.length))).toBe(1);
+  const recovery=await context.waitForEvent('page',{timeout:25000});
+  await expect(recovery.getByRole('heading',{name:'What happened?'})).toBeVisible();
+  await recovery.getByLabel('Why did you miss this question?').fill('I was away briefly.');await recovery.getByRole('button',{name:'Send reason',exact:true}).click();
+  await expect(recovery.getByRole('heading',{name:'What happened?'})).toHaveCount(0);
+  await recovery.locator('.prompt-settings summary').click();await recovery.getByRole('checkbox',{name:'Auto-open question window'}).uncheck();
+  await expect.poll(()=>worker.evaluate(()=>chrome.storage.local.get('autoOpenPrompts').then(d=>d.autoOpenPrompts))).toBe(false);
+  await recovery.close();
+  const second=await context.request.post(`${api}/sessions/`,{headers,data:{title:'Notifications only'}});const room2=await second.json();
+  const student=await worker.evaluate(()=>chrome.storage.local.get('token').then(d=>d.token));
+  await context.request.post(`${api}/sessions/join/`,{headers:{Authorization:`Token ${student}`},data:{code:room2.code,student_name:'Second Class Name',student_roll:'2026-002'}});
+  await worker.evaluate(sid=>chrome.storage.local.set({sessionId:sid}),room2.id);
+  await context.request.post(`${api}/sessions/${room2.id}/`,{headers,data:{action:'start'}});
+  const created=await context.request.post(`${api}/sessions/${room2.id}/questions/`,{headers,data:{prompt:'Notifications only question',kind:'short',duration:60}});const q2=(await created.json()).questions[0];
+  const count=context.pages().length;
+  await context.request.post(`${api}/sessions/${room2.id}/questions/${q2.id}/`,{headers,data:{action:'open'}});
+  await expect.poll(()=>worker.evaluate(()=>chrome.action.getBadgeText({}))).toBe('1');
+  await expect.poll(()=>worker.evaluate(()=>chrome.storage.local.get('handledPrompts').then(d=>d.handledPrompts.length))).toBe(3);
+  expect(context.pages().length).toBe(count);
+ }finally{await context.close()}
+});

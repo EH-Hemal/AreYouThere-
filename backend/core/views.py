@@ -1,4 +1,4 @@
-import csv, io, secrets
+import csv, io, secrets, json
 from datetime import timedelta
 from django.contrib.auth import authenticate
 from django.contrib.auth.password_validation import validate_password
@@ -58,6 +58,9 @@ def register(request):
 def login(request):
     u=authenticate(username=str(request.data.get('email','')).strip().lower(),password=request.data.get('password',''))
     if not u: return APIResponse({'detail':'Email or password is incorrect.'},status=400)
+    role=request.data.get('role')
+    if role is not None and role!=u.role:
+        return APIResponse({'detail':f'This is a {u.role} account. Choose {u.role.title()} under Log in as.'},status=400)
     token,created=Token.objects.get_or_create(user=u)
     if token.created < timezone.now()-timedelta(days=7):
         token.delete();token=Token.objects.create(user=u)
@@ -87,7 +90,22 @@ def sessions(request):
     if request.method=='POST':
         teacher_only(u);title=str(request.data.get('title','')).strip();course=str(request.data.get('course','')).strip()
         if not title or len(title)>160 or len(course)>100: raise ValidationError('Enter a title up to 160 characters and course up to 100 characters.')
-        s=Session.objects.create(owner=u,title=title,course=course,**timing.settings(request.data));return APIResponse(snapshot(s,u),status=201)
+        config=timing.settings(request.data)
+        raw=request.data.get('prepared_questions',[])
+        if isinstance(raw,str):
+            try: raw=json.loads(raw)
+            except (ValueError,TypeError): raise ValidationError('Invalid prepared questions.')
+        if not isinstance(raw,list) or len(raw)>200: raise ValidationError('Prepare up to 200 questions.')
+        prepared=[validate_question({**q,'duration':config['question_duration'],'scheduled_at':None}) for q in raw if isinstance(q,dict)]
+        if len(prepared)!=len(raw): raise ValidationError('Invalid question data.')
+        if config['repeat_question'] and len(prepared)!=1: raise ValidationError('Prepare exactly one question to repeat.')
+        candidate=Session(**config)
+        if config['delivery_mode']!='manual' and config['class_duration'] and timing.capacity(candidate)<1: raise ValidationError('Increase class duration or shorten the question cycle and quiet interval.')
+        if config['delivery_mode']!='manual' and config['class_duration'] and len(prepared)>timing.capacity(candidate): raise ValidationError('Too many prepared questions for this class. Adjust the timing or remove questions.')
+        with transaction.atomic():
+            s=Session.objects.create(owner=u,title=title,course=course,**config)
+            for values in prepared: Question.objects.create(session=s,**values)
+        return APIResponse(snapshot(s,u),status=201)
     qs=Session.objects.filter(owner=u) if u.role=='teacher' else Session.objects.filter(memberships__student=u)
     return APIResponse([{'id':s.pk,'title':s.title,'course':s.course,'status':s.status,'code':s.code,'created_at':s.created_at,'members':s.memberships.count(),'questions':s.questions.filter(opened_at__isnull=False).count()} for s in qs.order_by('-created_at')])
 
@@ -99,7 +117,16 @@ def join(request):
         timing.advance(s)
         if request.data.get('session_id') is not None and str(request.data['session_id'])!=str(s.pk): raise ValidationError('Code does not match the selected class.')
         if s.status=='ended': raise ValidationError('This session has ended.')
+        name=request.data.get('student_name');roll=request.data.get('student_roll')
+        if not isinstance(name,str) or not isinstance(roll,str): raise ValidationError('Enter your class name and student ID/roll.')
+        name=name.strip();roll=roll.strip()
+        if not name or len(name)>150 or not roll or len(roll)>80 or any(ord(c)<32 for c in name+roll): raise ValidationError('Enter a name up to 150 characters and an ID/roll up to 80 characters.')
+        existing=Membership.objects.filter(session=s,student=request.user).first()
+        if existing and existing.student_roll and (existing.display_name!=name or existing.student_roll.casefold()!=roll.casefold()): raise ValidationError('You already joined this class with different details. Open it from your recent sessions to keep your saved identity.')
+        if Membership.objects.filter(session=s,student_roll__iexact=roll).exclude(student=request.user).exists(): raise ValidationError('That ID/roll is already registered in this class.')
         m,_=Membership.objects.get_or_create(session=s,student=request.user)
+        if not m.student_roll:
+            m.display_name=name;m.student_roll=roll;m.save(update_fields=['display_name','student_roll'])
         m.last_seen=timezone.now();m.save(update_fields=['last_seen']);notify(s.pk)
     return APIResponse(snapshot(s,request.user))
 
@@ -111,7 +138,11 @@ def session_detail(request,pk):
         close_expired(s)
         if request.method=='POST':
             action=request.data.get('action');now=timezone.now()
-            if action=='start' and s.status=='lobby':
+            if action=='attendance_policy':
+                limit=request.data.get('miss_limit');excuse=request.data.get('excuse_misses',True)
+                if isinstance(limit,bool) or not isinstance(limit,int) or not 0<=limit<=100 or not isinstance(excuse,bool): raise ValidationError('Choose a whole percentage from 0 to 100 and an excuse policy.')
+                s.attendance_miss_limit=limit;s.attendance_excuse_misses=excuse
+            elif action=='start' and s.status=='lobby':
                 s.status='live';s.started_at=now
                 s.ends_at=now+timedelta(seconds=s.class_duration) if s.class_duration else None
                 s.next_question_at=timing.next_time(s,now)
@@ -231,14 +262,14 @@ def csv_safe(value):
 @api_view(['GET'])
 def export(request,pk):
     s=session_access(pk,request.user,owner=True);data=snapshot(s,request.user);out=io.StringIO();writer=csv.writer(out)
-    writer.writerow(['Student','Email','Question','Participation','Answer','Correctness','Connection','Reason','Review','Review note'])
+    writer.writerow(['Student name','ID/Roll','Question','Participation','Answer','Correctness','Connection','Reason','Review','Review note'])
     prompts={q['id']:q for q in data['questions']}
     for m in data['members']:
         for c in m['cells']:
             q=prompts[c['question_id']];answer=c['answer']
             if q['kind']=='mcq' and answer is not None: answer=q['options'][int(answer)]
             reason=c['reason'] or {}
-            writer.writerow(map(csv_safe,[m['name'],m['email'],q['prompt'],c['participation'],answer,'ungraded' if c['correct'] is None else 'correct' if c['correct'] else 'incorrect',m['connection'],reason.get('text'),reason.get('status'),reason.get('review_note')]))
+            writer.writerow(map(csv_safe,[m['name'],m['student_roll'],q['prompt'],c['participation'],answer,'ungraded' if c['correct'] is None else 'correct' if c['correct'] else 'incorrect',m['connection'],reason.get('text'),reason.get('status'),reason.get('review_note')]))
     response=HttpResponse(out.getvalue(),content_type='text/csv; charset=utf-8');response['Content-Disposition']=f'attachment; filename="areyouthere-session-{s.pk}.csv"';return response
 
 @api_view(['POST'])
@@ -253,3 +284,26 @@ def directory(request):
     now=timezone.now()
     qs=Session.objects.filter(status__in=['lobby','live']).filter(Q(ends_at__isnull=True)|Q(ends_at__gt=now)).select_related('owner')
     return APIResponse([{'id':s.pk,'title':s.title,'teacher':s.owner.get_full_name() or s.owner.username,'status':s.status} for s in qs.order_by('-created_at')[:200]])
+
+@api_view(['GET'])
+def attendance_export(request,pk):
+    with transaction.atomic():
+        s=session_access(pk,request.user,owner=True,lock=True)
+        timing.advance(s);close_expired(s);data=snapshot(s,request.user)
+    out=io.StringIO();writer=csv.writer(out)
+    writer.writerow(['Student name','ID/Roll','Joined at','Completed eligible checkpoints','Answered','Missed','Excused','Counted misses','Miss percentage','Maximum allowed miss percentage','Attendance','Provisional'])
+    for m in data['members']:
+        a=m['attendance']
+        writer.writerow(map(csv_safe,[m['name'],m['student_roll'],m['joined_at'],a['completed'],a['answered'],a['missed'],a['excused'],a['counted_misses'],a['miss_percent'],s.attendance_miss_limit,a['status'],a['provisional']]))
+    response=HttpResponse(out.getvalue(),content_type='text/csv; charset=utf-8')
+    response['Content-Disposition']=f'attachment; filename="areyouthere-attendance-{s.pk}.csv"'
+    return response
+
+@api_view(['POST'])
+def resolve_class(request):
+    if request.user.role!='student': raise PermissionDenied('Only students can join a class.')
+    s=get_object_or_404(Session,code=str(request.data.get('code','')).strip().upper())
+    if request.data.get('session_id') is not None and str(request.data['session_id'])!=str(s.pk): raise ValidationError('Code does not match the selected class.')
+    if s.status=='ended' or (s.ends_at and s.ends_at<=timezone.now()): raise ValidationError('This session has ended.')
+    member=s.memberships.filter(student=request.user).first()
+    return APIResponse({'id':s.pk,'title':s.title,'code':s.code,'already_joined':bool(member and member.student_roll)})

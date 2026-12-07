@@ -16,12 +16,12 @@ test('actual MV3 extension and teacher dashboard: join, answer, reconnect, sched
   await panel.getByLabel('Full name').fill('QA Student');await panel.getByLabel('Email address').fill(credentials.student);await panel.getByLabel('Password',{exact:true}).fill(credentials.password);await panel.getByRole('button',{name:'Create account',exact:true}).last().click();
   await expect(panel.getByRole('heading',{name:'Your seat is ready.'})).toBeVisible();
   const teacherContext=await browser.newContext({viewport:{width:1440,height:1000}});const teacher=await teacherContext.newPage();teacher.on('pageerror',error=>console.error('Teacher page error:',error.message));teacher.on('crash',()=>console.error('Teacher renderer crashed'));await teacher.goto('/');
-  await teacher.getByLabel('Email address').fill(credentials.teacher);await teacher.getByLabel('Password',{exact:true}).fill(credentials.password);await teacher.getByRole('button',{name:'Sign in',exact:true}).last().click();
+  await teacher.getByLabel('Log in as').selectOption('teacher');await teacher.getByLabel('Email address').fill(credentials.teacher);await teacher.getByLabel('Password',{exact:true}).fill(credentials.password);await teacher.getByRole('button',{name:'Sign in',exact:true}).last().click();
   await expect(teacher.getByRole('heading',{name:'Hello, QA.'})).toBeVisible();
   fs.mkdirSync('verification',{recursive:true});await teacher.screenshot({path:'verification/teacher-overview.png',fullPage:true});
   await teacher.getByRole('button',{name:'Create session',exact:true}).click();await teacher.getByLabel('Session title').fill('QA · Data structures studio');await teacher.getByLabel('Course or group (optional)').fill('CSE 2201');await teacher.getByRole('dialog').getByRole('button',{name:'Create session'}).click();
   await expect(teacher.getByRole('heading',{name:'QA · Data structures studio'})).toBeVisible();
-  const code=(await teacher.locator('.code-copy strong').innerText()).trim();await panel.getByLabel('Session code').fill(code);await panel.getByRole('button',{name:'Join class'}).click();await expect(panel.getByRole('heading',{name:'You’re in the lobby.'})).toBeVisible();
+  const code=(await teacher.locator('.code-copy strong').innerText()).trim();await panel.getByLabel('Session code').fill(code);await expect(panel.getByLabel('Student name',{exact:true})).toHaveCount(0);await panel.locator('.join-card').getByRole('button',{name:'Continue'}).click();await panel.getByRole('dialog').getByLabel('Student name',{exact:true}).fill('QA Student');await panel.getByRole('dialog').getByLabel('Student ID / Roll').fill('2026-001');await panel.getByRole('dialog').getByRole('button',{name:'Join class'}).click();await expect(panel.getByRole('heading',{name:'You’re in the lobby.'})).toBeVisible();
   await expect(teacher.locator('tbody')).toContainText('QA Student');
   await teacher.getByRole('button',{name:'Start session',exact:true}).click();
   await teacher.getByRole('button',{name:'Create question',exact:true}).click();await teacher.getByLabel('Question',{exact:true}).fill('Which structure follows FIFO?');
@@ -36,7 +36,7 @@ test('actual MV3 extension and teacher dashboard: join, answer, reconnect, sched
   await panel.screenshot({path:'verification/student-extension.png',fullPage:true});await teacher.screenshot({path:'verification/teacher-live.png',fullPage:true});
   await context.setOffline(true);await expect(panel.getByText(/Reconnecting to live updates/)).toBeVisible();await context.setOffline(false);await expect(panel.getByRole('heading',{name:'You’re all set.'})).toBeVisible();
   await teacher.getByRole('button',{name:'Close question',exact:true}).click();
-  const token=await teacher.evaluate(()=>sessionStorage.getItem('ayt-token'));const sid=new URL(teacher.url()).searchParams.get('session');
+  const token=await teacher.evaluate(()=>sessionStorage.getItem('ayt-token')||localStorage.getItem('ayt-token'));const sid=new URL(teacher.url()).searchParams.get('session');
   const request=teacherContext.request;const headers={Authorization:`Token ${token}`};
   const scheduled=await request.post(`http://127.0.0.1:8000/api/sessions/${sid}/questions/`,{headers,data:{prompt:'In one word, how is the pace?',kind:'short',duration:10,scheduled_at:new Date(Date.now()+2000).toISOString()}});expect(scheduled.status()).toBe(201);
   // The worker starts after the due time: delivery must recover from MySQL.

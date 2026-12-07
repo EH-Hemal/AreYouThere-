@@ -8,6 +8,7 @@ from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 from .models import Session, Question
 from . import timing
+from .attendance import attendance_data
 
 log = logging.getLogger(__name__)
 
@@ -32,9 +33,12 @@ def open_question(session, question, now=None):
     if session.status != 'live': raise ValidationError('Start the session before sending a question.')
     if question.status not in ['draft','scheduled']: raise ValidationError('This question has already been sent.')
     if session.questions.filter(status='open').exists(): raise ValidationError('Close the current question first.')
+    ready=timing.ready_at(session)
+    if ready and now<ready: raise ValidationError('Wait until recovery and the quiet interval finish before sending another question.')
+    if not timing.can_fit(session,question,now): raise ValidationError('Not enough class time remains for the answer and recovery cycle.')
     question.status='open';question.opened_at=now;question.deadline=now+timedelta(seconds=question.duration)
     question.schedule_error='';question.save()
-    session.next_question_at=timing.next_time(session,now);session.save(update_fields=['next_question_at']);notify(session.pk)
+    session.next_question_at=timing.next_time(session,question.deadline+timedelta(seconds=session.recovery_delay+session.recovery_duration if session.recovery_duration else 0));session.save(update_fields=['next_question_at']);notify(session.pk)
 
 def advance_schedule():
     now = timezone.now()
@@ -46,14 +50,19 @@ def advance_schedule():
             session=Session.objects.select_for_update().get(pk=sid)
             timing.advance(session,now)
             close_expired(session,now)
-            if session.status=='live' and session.next_question_at and now>=session.next_question_at and not session.questions.filter(status='open').exists():
+            ready=timing.ready_at(session)
+            if session.status=='live' and (not ready or now>=ready) and session.next_question_at and now>=session.next_question_at and not session.questions.filter(status='open').exists():
                 queued=session.questions.filter(status='draft').first()
-                if queued: open_question(session,queued,now)
+                if not queued and session.repeat_question:
+                    template=session.questions.order_by('id').first()
+                    if template and timing.can_fit(session,template,now):
+                        queued=Question.objects.create(session=session,**{k:getattr(template,k) for k in ['prompt','kind','options','correct_option','duration']})
+                if queued and timing.can_fit(session,queued,now): open_question(session,queued,now)
             for q in session.questions.filter(status='scheduled',scheduled_at__lte=now).order_by('scheduled_at','id'):
                 if session.status == 'ended':
                     q.status='draft';q.schedule_error='Session ended before scheduled delivery.';q.save();continue
-                if session.status != 'live' or session.questions.filter(status='open').exists():
-                    error='Waiting for the session to start.' if session.status != 'live' else 'Waiting for the current question to close.'
+                if session.status != 'live' or session.questions.filter(status='open').exists() or (timing.ready_at(session) and now<timing.ready_at(session)) or not timing.can_fit(session,q,now):
+                    error='Waiting for the session to start.' if session.status != 'live' else 'Waiting for the answer, recovery and quiet interval; delivery also requires enough class time.'
                     if q.schedule_error != error:
                         q.schedule_error=error;q.save();notify(sid)
                     break
@@ -95,5 +104,5 @@ def snapshot(session,user):
         answered=sum(c['participation']=='answered' for c in cells)
         missed=sum(c['participation']=='missed' for c in cells)
         excused=sum(c['participation']=='missed' and c['reason'] is not None and c['reason']['status']=='accepted' for c in cells)
-        rows.append({'id':m.pk,'student_id':m.student_id,'name':m.student.get_full_name() or m.student.username,'email':m.student.email,'joined_at':m.joined_at,'connection':'connected' if m.last_seen and m.last_seen>now-timedelta(seconds=45) else 'offline','last_seen':m.last_seen,'answered':answered,'missed':missed,'excused':excused,'eligible':sum(c['participation']!='not_eligible' for c in cells),'cells':cells})
+        rows.append({'attendance':attendance_data(session,cells,questions,now),'id':m.pk,'student_id':m.student_id,'name':m.display_name or 'Name not provided','student_roll':m.student_roll,'joined_at':m.joined_at,'connection':'connected' if m.last_seen and m.last_seen>now-timedelta(seconds=45) else 'offline','last_seen':m.last_seen,'answered':answered,'missed':missed,'excused':excused,'eligible':sum(c['participation']!='not_eligible' for c in cells),'cells':cells})
     return {**{k:getattr(session,k) for k in timing.FIELDS},'id':session.pk,'title':session.title,'course':session.course,'code':session.code,'status':session.status,'created_at':session.created_at,'started_at':session.started_at,'ended_at':session.ended_at,'teacher':session.owner.get_full_name() or session.owner.username,'questions':[question_data(q,teacher) for q in questions],'members':rows,'server_time':now}

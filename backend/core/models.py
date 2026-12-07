@@ -11,6 +11,9 @@ class User(AbstractUser):
     role = models.CharField(max_length=12, choices=[('student','Student'),('teacher','Teacher')], default='student')
 
 class Session(models.Model):
+    attendance_miss_limit = models.PositiveSmallIntegerField(null=True, blank=True)
+    attendance_excuse_misses = models.BooleanField(default=True)
+    repeat_question = models.BooleanField(default=False)
     class_duration = models.PositiveIntegerField(default=0)
     delivery_mode = models.CharField(max_length=10, default='manual')
     interval_seconds = models.PositiveIntegerField(default=300)
@@ -31,12 +34,14 @@ class Session(models.Model):
     ended_at = models.DateTimeField(null=True, blank=True)
 
 class Membership(models.Model):
+    display_name = models.CharField(max_length=150, blank=True)
+    student_roll = models.CharField(max_length=80, null=True, blank=True)
     session = models.ForeignKey(Session, on_delete=models.CASCADE, related_name='memberships')
     student = models.ForeignKey(User, on_delete=models.CASCADE, related_name='memberships')
     joined_at = models.DateTimeField(auto_now_add=True)
     last_seen = models.DateTimeField(null=True)
     class Meta:
-        constraints = [models.UniqueConstraint(fields=['session','student'], name='one_membership')]
+        constraints = [models.UniqueConstraint(fields=['session','student'], name='one_membership'),models.UniqueConstraint(fields=['session','student_roll'],name='one_roll_per_class')]
 
 class Question(models.Model):
     session = models.ForeignKey(Session, on_delete=models.CASCADE, related_name='questions')

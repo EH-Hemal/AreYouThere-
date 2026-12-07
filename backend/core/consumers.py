@@ -28,3 +28,7 @@ class SessionConsumer(AsyncJsonWebsocketConsumer):
             except Exception: pass
 
     async def session_changed(self,event): await self.send_json({'type':'sync'})
+
+    async def receive_json(self,content,**kwargs):
+        if isinstance(content,dict) and content.get('type')=='ping':
+            await self.send_json({'type':'pong'})

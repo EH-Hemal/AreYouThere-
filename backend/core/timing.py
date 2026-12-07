@@ -3,7 +3,7 @@ import secrets
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
-FIELDS = ['class_duration','delivery_mode','interval_seconds','random_min','random_max','question_duration','recovery_delay','recovery_duration','ends_at','next_question_at']
+FIELDS = ['attendance_miss_limit','attendance_excuse_misses','repeat_question','class_duration','delivery_mode','interval_seconds','random_min','random_max','question_duration','recovery_delay','recovery_duration','ends_at','next_question_at']
 
 def settings(data):
     result={}
@@ -17,12 +17,37 @@ def settings(data):
     result['delivery_mode']=data.get('delivery_mode','manual')
     if result['delivery_mode'] not in ['manual','fixed','random']: raise ValidationError('Choose manual, fixed or random delivery.')
     if result['random_max']<result['random_min']: raise ValidationError('Random maximum must be at least the minimum.')
+    repeat=data.get('repeat_question',False)
+    if not isinstance(repeat,bool): raise ValidationError('Repeat question must be true or false.')
+    result['repeat_question']=repeat
     return result
 
 def next_time(session,now):
     if session.delivery_mode=='manual': return None
     delay=session.interval_seconds if session.delivery_mode=='fixed' else secrets.randbelow(session.random_max-session.random_min+1)+session.random_min
     return now+timedelta(seconds=delay)
+
+def cycle_seconds(session,duration=None):
+    return (duration or session.question_duration)+(session.recovery_delay+session.recovery_duration if session.recovery_duration else 0)
+
+def capacity(session,gap=None):
+    if not session.class_duration: return 0
+    gap=gap if gap is not None else (session.random_min if session.delivery_mode=='random' else session.interval_seconds)
+    return session.class_duration//(cycle_seconds(session)+gap)
+
+def ready_at(session):
+    from .services import effective_close
+    last=session.questions.filter(opened_at__isnull=False).order_by('-opened_at','-id').first()
+    if not last: return None
+    _,end_at=recovery(last)
+    end_at=end_at or effective_close(last)
+    # A scheduled question and a manual send observe the same quiet interval.
+    gap=session.random_min if session.delivery_mode=='random' else session.interval_seconds if session.delivery_mode=='fixed' else 0
+    earliest=end_at+timedelta(seconds=gap)
+    return max(earliest,session.next_question_at) if session.next_question_at else earliest
+
+def can_fit(session,question,now):
+    return not session.ends_at or now+timedelta(seconds=cycle_seconds(session,question.duration))<=session.ends_at
 
 def advance(session,now=None):
     from .services import notify
